@@ -1753,7 +1753,7 @@ function wireSharingPicker(fieldId, ids, getExcludeId, datesMap, getBaseDates){
     state.customers.forEach(c=>{
       c.pets.forEach(p=>{
         if(p.id===excludeId || ids.includes(p.id)) return;
-        if(p.name.toLowerCase().includes(q)) matches.push({p,c});
+        if(lc(p.name).includes(q)) matches.push({p,c});
       });
     });
     results.innerHTML = matches.slice(0,6).map(({p,c})=>
@@ -3307,17 +3307,24 @@ function isPhone(){ return document.documentElement.classList.contains('is-phone
 /* =========================================================
    RENDER: SIDEBAR
    ========================================================= */
+/* Null-safe text for searching — blank fields (no phone, no breed) come
+   back from the cloud as null, and calling .toLowerCase() on null crashed
+   the search box for every query that reached such a customer/pet. */
+function lc(x){ return String(x == null ? '' : x).toLowerCase(); }
+function digitsOnly(x){ return String(x == null ? '' : x).replace(/\D/g,''); }
 function renderSidebarOrHide(){
   const list = document.getElementById('customerList');
   const q = (document.getElementById('custSearch').value || '').toLowerCase().trim();
   let customers = state.customers;
+  const qDigits = digitsOnly(q);
   if(q){
     customers = customers.filter(c =>
-      c.name.toLowerCase().includes(q) || c.phone.includes(q) ||
-      c.pets.some(p => p.name.toLowerCase().includes(q) || p.breed.toLowerCase().includes(q))
+      lc(c.name).includes(q) || lc(c.phone).includes(q) ||
+      (qDigits.length >= 3 && digitsOnly(c.phone).includes(qDigits)) ||
+      (c.pets||[]).some(p => lc(p.name).includes(q) || lc(p.breed).includes(q))
     );
   }
-  customers = customers.slice().sort((a,b)=> a.name.localeCompare(b.name));
+  customers = customers.slice().sort((a,b)=> lc(a.name).localeCompare(lc(b.name)));
   if(customers.length === 0){
     list.innerHTML = `<div class="empty-side">No customers found.</div>`;
     return;
@@ -9040,7 +9047,7 @@ async function runArchiveSearch(query){
   if(!query){ resultBox.innerHTML = ''; return; }
   if(!cloudEnabled){ resultBox.innerHTML = `<div style="color:var(--ink-soft);">Search needs an active cloud connection.</div>`; return; }
   const q = query.toLowerCase();
-  const matchedCustomers = state.customers.filter(c => c.name.toLowerCase().includes(q) || c.pets.some(p=>p.name.toLowerCase().includes(q)));
+  const matchedCustomers = state.customers.filter(c => lc(c.name).includes(q) || c.pets.some(p=>lc(p.name).includes(q)));
   if(matchedCustomers.length===0){ resultBox.innerHTML = `<div style="color:var(--ink-soft);">No customer matches "${esc(query)}".</div>`; return; }
   const custIds = matchedCustomers.map(c=>c.id);
   resultBox.innerHTML = `<div style="color:var(--ink-soft);">Searching…</div>`;
@@ -11337,7 +11344,7 @@ function openWaitlistAddModal(){
   }
   function refreshCustOptions(filterText){
     const q = (filterText||'').trim().toLowerCase();
-    const filtered = state.customers.filter(c => !q || c.name.toLowerCase().includes(q) || c.pets.some(p=>p.name.toLowerCase().includes(q))).slice().sort((a,b)=>a.name.localeCompare(b.name));
+    const filtered = state.customers.filter(c => !q || lc(c.name).includes(q) || c.pets.some(p=>lc(p.name).includes(q))).slice().sort((a,b)=>lc(a.name).localeCompare(lc(b.name)));
     const sel = document.getElementById('wl_cust');
     const prevVal = sel.value;
     sel.innerHTML = custPickerOptionsHtml(filtered, q);
@@ -11553,7 +11560,7 @@ function openCalendarNewBookingModal(prefRoomId, prefDate){
     const cust = getCustomer(document.getElementById('cb_cust').value);
     document.getElementById('cb_pet').innerHTML = cust ? (cust.pets.map(p=>`<option value="${p.id}">${ANIMAL_ICON[p.type]} ${petLabel(p)}</option>`).join('') || '<option value="">No pets</option>') : PET_PICKER_EMPTY;
     if(cust && query){
-      const matchedPet = cust.pets.find(p=>p.name.toLowerCase().includes(query));
+      const matchedPet = cust.pets.find(p=>lc(p.name).includes(query));
       if(matchedPet) document.getElementById('cb_pet').value = matchedPet.id;
     }
     document.getElementById('cb_flagWrap').innerHTML = customerFlagBannerHtml(cust);
@@ -11562,7 +11569,7 @@ function openCalendarNewBookingModal(prefRoomId, prefDate){
   function refreshCustOptions(filterText){
     const q = filterText.trim().toLowerCase();
     const filtered = state.customers
-      .filter(c => !q || c.name.toLowerCase().includes(q) || c.pets.some(p=>p.name.toLowerCase().includes(q)))
+      .filter(c => !q || lc(c.name).includes(q) || c.pets.some(p=>lc(p.name).includes(q)))
       .slice().sort((a,b)=> a.name.localeCompare(b.name));
     const sel = document.getElementById('cb_cust');
     const prevVal = sel.value;
@@ -11969,7 +11976,7 @@ function openFullBookingModal(prefTime, prefBay){
     const cust = getCustomer(document.getElementById('b_cust').value);
     document.getElementById('b_pet').innerHTML = cust ? (cust.pets.map(p=>`<option value="${p.id}">${ANIMAL_ICON[p.type]} ${petLabel(p)}</option>`).join('') || '<option value="">No pets</option>') : PET_PICKER_EMPTY;
     if(cust && query){
-      const matchedPet = cust.pets.find(p=>p.name.toLowerCase().includes(query));
+      const matchedPet = cust.pets.find(p=>lc(p.name).includes(query));
       if(matchedPet) document.getElementById('b_pet').value = matchedPet.id;
     }
     checkBoardingTag();
@@ -11984,7 +11991,7 @@ function openFullBookingModal(prefTime, prefBay){
   function refreshCustOptions(filterText){
     const q = filterText.trim().toLowerCase();
     const filtered = state.customers
-      .filter(c => !q || c.name.toLowerCase().includes(q) || c.pets.some(p=>p.name.toLowerCase().includes(q)))
+      .filter(c => !q || lc(c.name).includes(q) || c.pets.some(p=>lc(p.name).includes(q)))
       .slice().sort((a,b)=> a.name.localeCompare(b.name));
     const sel = document.getElementById('b_cust');
     const prevVal = sel.value;
