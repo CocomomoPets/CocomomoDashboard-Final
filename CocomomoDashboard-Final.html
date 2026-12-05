@@ -636,6 +636,7 @@
     <button class="btn" id="enquiryBtn" title="Quick nights &amp; price estimate for an unconfirmed enquiry — nothing here is saved">Enquiry calculator</button>
     <button class="btn" id="policiesBtn">Boarding policies</button>
     <button class="btn" id="ratesBtn" title="Room rates, surcharges, holidays &amp; closed dates — plus Staff &amp; leave">Rates &amp; Staff</button>
+    <button class="btn" id="unpaidBillsBtn" title="Customers who still owe money after check-out (boarding) or after their grooming appointment — plus stays past their check-out date that were never checked out">💰 Unpaid bills</button>
     <button class="btn" id="scheduleBtn" title="Reminders for tomorrow's appointments/checkouts, and the monthly revenue/occupancy report">Reminders &amp; Reports</button>
     <button class="btn" id="historyBtn" title="Recent edits (with undo), the log of cancelled appointments/stays, and the incident/injury log">Change log &amp; Cancellations</button>
     <button class="btn" id="archiveBtn" title="Move old finished records out of the main tables — plus daily automatic Backups">Archive &amp; Backup</button>
@@ -2015,6 +2016,7 @@ function resolveChangeEntity(entry){
     case 'Stay': return findStayById(entry.ref.stayId);
     case 'Charge': { const s = findStayById(entry.ref.stayId); return s ? s.charges.find(c=>c.id===entry.ref.chargeId) : null; }
     case 'Payment': { const c = getCustomer(entry.ref.custId); return c ? (c.payments||[]).find(p=>p.id===entry.ref.paymentId) : null; }
+    case 'Grooming': { for(const c of state.customers) for(const p of c.pets){ const g = (p.groomingHistory||[]).find(x=>x.id===entry.ref.groomId); if(g) return g; } return null; }
     default: return null;
   }
 }
@@ -2035,7 +2037,7 @@ function undoChange(entryId){
     if(clash){ toast(`Can't undo — ${clash.room} is now booked by someone else for those dates`); return; }
     if(!confirm('Undo this date change? Free grooming appointments are not moved automatically — check them afterwards.')) return;
   }
-  obj[entry.field] = entry.oldValue;
+  obj[entry.field] = entry.field==='paid' ? (entry.oldValue===true || entry.oldValue==='true') : entry.oldValue;
   entry.undone = true;
   logChange(entry.entityType, entry.ref, entry.entityLabel, entry.field, entry.fieldLabel, currentVal, entry.oldValue);
   closeModal();
@@ -2044,6 +2046,8 @@ function undoChange(entryId){
   toast('Change undone');
 }
 function changeLogValueDisplay(v){
+  if(v === true) return 'Yes';
+  if(v === false) return 'No';
   if(v === '' || v == null) return '(empty)';
   const s = String(v);
   if(/^\d{4}-\d{2}-\d{2}$/.test(s)) return fmtDate(s);
@@ -2476,6 +2480,202 @@ function openLapsedCustomersModal(months){
     btn.addEventListener('click', ()=> openLapsedCustomersModal(+btn.dataset.lapsedMonths));
   });
   wireJumpToCustomerCards('[data-jump-customer]');
+}
+
+/* =========================================================
+   UNPAID BILLS (5 Dec 2026) — everyone who still owes money after
+   they've gone home, so the bill can be chased:
+   - Boarding: stays whose check-out date has passed (or that checked out
+     today) and still have an outstanding balance (same number as the stay
+     card / Today grid). A combined bill is listed once for the whole group.
+   - Grooming: billable appointments (not FBG, not "(Boarding)" — those go
+     on the stay's bill) that are dated before today (or picked up today)
+     and haven't been ticked Paid. Past ones still "Not arrived" are shown
+     separately: either a no-show, or the status was never updated.
+   ========================================================= */
+function computeUnpaidBills(){
+  const today = todayStr();
+  const boarding = [];
+  const seenGroups = new Set();
+  flattenAllStays(state.customers).forEach(({stay})=>{
+    const due = stay.checkOut < today || (stay.checkOut===today && stay.status==='Past');
+    if(!due) return;
+    const owner = findStayOwnerCustomer(stay.id);
+    if(!owner) return;
+    let billing;
+    try{ billing = computeStayBilling(owner, stay); }catch(err){ console.warn('Unpaid bills: billing failed', err); return; }
+    if(billing.balance <= 0.004) return;
+    let stays = [stay];
+    if(billing.isMerged){
+      stays = getStayBillingGroup(owner, stay);
+      const key = stays.map(st=>st.id).sort().join('|');
+      if(seenGroups.has(key)) return;
+      seenGroups.add(key);
+    }
+    stays.sort((a,b)=>a.checkIn.localeCompare(b.checkIn));
+    const lastOut = stays.reduce((m,st)=> st.checkOut > m ? st.checkOut : m, stays[0].checkOut);
+    const petNames = [];
+    stays.forEach(st=>(st.pets||[]).forEach(sp=>[sp.petId, ...(sp.sharingWith||[])].forEach(id=>{
+      const r = findPetWithCustomer(id);
+      if(r.pet && !petNames.includes(r.pet.name)) petNames.push(r.pet.name);
+    })));
+    boarding.push({
+      cust: owner, stay, stays, petNames, lastOut,
+      total: billing.isMerged ? billing.groupCost : computeStayCost(stay).total,
+      paid: billing.paid, balance: billing.balance, isMerged: billing.isMerged,
+      notCheckedOut: stays.some(st=>st.status==='Active'),
+      daysLate: nightsBetween(lastOut, today),
+    });
+  });
+  boarding.sort((a,b)=> a.lastOut.localeCompare(b.lastOut));
+  const grooming = [], noShow = [];
+  state.customers.forEach(cust=>(cust.pets||[]).forEach(pet=>(pet.groomingHistory||[]).forEach(g=>{
+    if(!groomIsBillable(g) || g.paid) return;
+    const due = g.date < today || (g.date===today && g.status==='Picked up');
+    if(!due) return;
+    const item = { cust, pet, g, daysLate: nightsBetween(g.date, today) };
+    if((g.status||'Not arrived')==='Not arrived') noShow.push(item); else grooming.push(item);
+  })));
+  const byDate = (a,b)=> (a.g.date+(a.g.time||'')).localeCompare(b.g.date+(b.g.time||''));
+  grooming.sort(byDate); noShow.sort(byDate);
+  const boardingTotal = boarding.reduce((s,b)=>s+b.balance,0);
+  // 5 Dec 2026: stays whose check-out date has passed but nobody pressed
+  // Check out — listed whether paid or not, so the room/status gets fixed.
+  const notOut = [];
+  flattenAllStays(state.customers).forEach(({stay, primaryPetId})=>{
+    if(stay.status!=='Active' || !(stay.checkOut < today)) return;
+    const owner = findStayOwnerCustomer(stay.id);
+    if(!owner) return;
+    let balance = 0;
+    try{ balance = computeStayBilling(owner, stay).balance; }catch(err){}
+    const petNames = [];
+    (stay.pets||[]).forEach(sp=>[sp.petId, ...(sp.sharingWith||[])].forEach(id=>{
+      const r = findPetWithCustomer(id);
+      if(r.pet && !petNames.includes(r.pet.name)) petNames.push(r.pet.name);
+    }));
+    notOut.push({ cust: owner, stay, primaryPetId, petNames, balance, daysLate: nightsBetween(stay.checkOut, today) });
+  });
+  notOut.sort((a,b)=> a.stay.checkOut.localeCompare(b.stay.checkOut));
+  const notOutOnlyCount = notOut.filter(n=>n.balance <= 0.004).length; // unpaid ones already counted under boarding
+  return { boarding, grooming, noShow, notOut, boardingTotal, count: boarding.length + grooming.length + noShow.length + notOutOnlyCount };
+}
+function updateUnpaidBillsBtn(){
+  const btn = document.getElementById('unpaidBillsBtn');
+  if(!btn) return;
+  let n = 0;
+  try{ n = computeUnpaidBills().count; }catch(err){ console.warn('Unpaid bills count failed', err); }
+  const label = n ? `💰 Unpaid bills (${n})` : '💰 Unpaid bills';
+  if(btn.textContent !== label) btn.textContent = label;
+  btn.classList.toggle('btn-danger', n > 0);
+}
+function openUnpaidBillsModal(section){
+  section = section || 'boarding';
+  const r = computeUnpaidBills();
+  const lateTxt = d => d<=0 ? 'today' : `${d} day${d===1?'':'s'} ago`;
+  const boardingHtml = r.boarding.length===0
+    ? `<div class="placeholder" style="height:110px;"><b>All boarding bills settled</b><div>No stay with a passed check-out date still owes money.</div></div>`
+    : `<div style="font-size:13px;margin-bottom:10px;"><b>${r.boarding.length}</b> bill${r.boarding.length===1?'':'s'} · total outstanding <b style="color:var(--danger);">RM ${fmtRM2(r.boardingTotal)}</b></div>` +
+      r.boarding.map(b=>`
+      <div class="today-card" style="cursor:default;align-items:flex-start;">
+        <div class="avatar" style="${avatarStyle(colorFor(b.cust.id))}">${initials(b.cust.name)}</div>
+        <div class="today-card-main">
+          <div class="today-card-pet">${esc(b.cust.name)} <span style="font-weight:500;color:var(--ink-soft);">· ${esc(b.cust.phone||'')}</span></div>
+          <div class="today-card-sub">🏨 ${esc(b.petNames.join(', ')||'—')}${b.isMerged?` · combined bill (${b.stays.length} stays)`:''}</div>
+          ${b.stays.map(st=>`<div class="today-card-sub">${fmtDateWithDay(st.checkIn)} → ${fmtDateWithDay(st.checkOut)}${st.status==='Active'?' · <b style="color:var(--danger);">not checked out yet</b>':''}</div>`).join('')}
+          <div class="today-card-sub">Check-out ${lateTxt(b.daysLate)} · Total RM ${fmtRM2(b.total)} · Paid RM ${fmtRM2(b.paid)}</div>
+          <div class="today-card-due">💰 RM ${fmtRM2(b.balance)} outstanding</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button class="btn btn-sm btn-primary" data-unpaid-pay="${b.cust.id}|${b.stay.id}">+ Add payment</button>
+          <button class="btn btn-sm" data-jump-customer="${b.cust.id}">Open customer</button>
+        </div>
+      </div>`).join('');
+  const groomCard = it=>`
+      <div class="today-card" style="cursor:default;">
+        <div class="avatar" style="${avatarStyle(colorFor(it.cust.id))}">${initials(it.cust.name)}</div>
+        <div class="today-card-main">
+          <div class="today-card-pet">${ANIMAL_ICON[it.pet.type]||'🐾'} ${esc(it.pet.name)} <span class="badge ${GROOM_STATUS_BADGE[it.g.status]||'badge-past'}">${GROOM_STATUS_ICON[it.g.status]||''} ${esc(it.g.status||'Not arrived')}</span></div>
+          <div class="today-card-sub">${esc(it.cust.name)} · ${esc(it.cust.phone||'')}</div>
+          <div class="today-card-sub">${fmtDateWithDay(it.g.date)} ${esc(it.g.time||'')} · ${esc(it.g.bay||'')} · ${esc((it.g.apptTypes||[]).join(', ')||'—')}${(it.g.addons||[]).length?' + '+it.g.addons.map(esc).join(', '):''} · ${lateTxt(it.daysLate)}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button class="btn btn-sm btn-primary" data-unpaid-groom-paid="${it.g.id}">✅ Mark paid</button>
+          <button class="btn btn-sm" data-unpaid-groom-open="${it.cust.id}|${it.pet.id}">Open pet</button>
+        </div>
+      </div>`;
+  const groomingHtml = (r.grooming.length===0
+      ? `<div class="placeholder" style="height:110px;"><b>All grooming bills settled</b><div>Every finished grooming appointment is ticked Paid.</div></div>`
+      : `<div style="font-size:13px;margin-bottom:10px;"><b>${r.grooming.length}</b> appointment${r.grooming.length===1?'':'s'} groomed but not ticked Paid.</div>` + r.grooming.map(groomCard).join(''))
+    + (r.noShow.length ? `
+      <div class="history-group-label" style="margin-top:16px;">Still "Not arrived" (${r.noShow.length})</div>
+      <div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:8px;">Past appointments whose status was never updated. If the pet was groomed, mark it paid once the customer pays; if it was a no-show, delete the appointment (reason: Customer cancelled).</div>
+      ${r.noShow.map(groomCard).join('')}` : '');
+  const gCount = r.grooming.length + r.noShow.length;
+  const notOutHtml = r.notOut.length===0
+    ? `<div class="placeholder" style="height:110px;"><b>Nothing to check out</b><div>Every stay past its check-out date has been checked out.</div></div>`
+    : `<div style="font-size:13px;margin-bottom:10px;"><b>${r.notOut.length}</b> stay${r.notOut.length===1?'':'s'} past the check-out date still showing as Active.</div>` +
+      r.notOut.map(n=>`
+      <div class="today-card" style="cursor:default;align-items:flex-start;">
+        <div class="avatar" style="${avatarStyle(colorFor(n.cust.id))}">${initials(n.cust.name)}</div>
+        <div class="today-card-main">
+          <div class="today-card-pet">🏨 ${esc(n.petNames.join(', ')||'—')} <span style="font-weight:500;color:var(--ink-soft);">· ${esc(n.cust.name)}</span></div>
+          <div class="today-card-sub">${fmtDateWithDay(n.stay.checkIn)} → ${fmtDateWithDay(n.stay.checkOut)} · check-out ${lateTxt(n.daysLate)}</div>
+          ${n.balance > 0.004 ? `<div class="today-card-due">💰 RM ${fmtRM2(n.balance)} still owing</div>` : `<div class="today-card-paid">✅ Fully paid</div>`}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button class="btn btn-sm btn-primary" data-unpaid-checkout="${n.stay.id}">Check out</button>
+          <button class="btn btn-sm" data-jump-customer="${n.cust.id}">Open customer</button>
+        </div>
+      </div>`).join('');
+  openModal(`
+    <div class="modal-head"><h3>💰 Unpaid bills</h3><button class="modal-close">✕</button></div>
+    <div class="modal-body">
+      ${subTabRowHtml('unpaidTabs', [{label:`Boarding (${r.boarding.length})`, active:section==='boarding'}, {label:`Grooming (${gCount})`, active:section==='grooming'}, {label:`Not checked out (${r.notOut.length})`, active:section==='notout'}])}
+      <div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:12px;">${section==='notout'
+        ? 'Stays whose check-out date has passed but the Check out button was never pressed — paid or not. Press Check out once the pet has gone home (unpaid ones will ask for the payment first).'
+        : section==='boarding'
+        ? 'Stays whose check-out date has passed but still have money owing — oldest first. The amount is the same as on the stay card (cost minus recorded payments).'
+        : 'Grooming appointments that are finished but not ticked Paid — oldest first. Free grooming (FBG) and grooming during a boarding stay are billed on the stay instead, so they don\'t appear here.'}</div>
+      ${section==='notout' ? notOutHtml : section==='boarding' ? boardingHtml : groomingHtml}
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-primary" id="cancelBtn">Close</button>
+    </div>
+  `, {wide:true});
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  wireSubTabRow('unpaidTabs', [
+    {active:section==='boarding', onClick:()=>openUnpaidBillsModal('boarding')},
+    {active:section==='grooming', onClick:()=>openUnpaidBillsModal('grooming')},
+    {active:section==='notout', onClick:()=>openUnpaidBillsModal('notout')},
+  ]);
+  document.querySelectorAll('[data-unpaid-checkout]').forEach(btn=>btn.addEventListener('click', ()=>{
+    const stay = findStayById(btn.dataset.unpaidCheckout);
+    const cust = stay && findStayOwnerCustomer(stay.id);
+    if(!stay || !cust) return;
+    if(blockCheckoutIfUnpaid(stay)) return;
+    openChecklistModal('Check-out checklist', checkoutChecklistItems(cust, stay), 'Complete check-out', ()=>{
+      if(blockCheckoutIfUnpaid(stay)) return;
+      stay.status='Past'; scheduleSync(); render(); toast('Checked out');
+      openUnpaidBillsModal('notout');
+    });
+  }));
+  wireJumpToCustomerCards('[data-jump-customer]');
+  document.querySelectorAll('[data-unpaid-pay]').forEach(btn=>btn.addEventListener('click', ()=>{
+    const [custId, stayId] = btn.dataset.unpaidPay.split('|');
+    const cust = getCustomer(custId);
+    if(cust) openPaymentModal(cust, null, stayId, ()=>openUnpaidBillsModal('boarding'));
+  }));
+  document.querySelectorAll('[data-unpaid-groom-paid]').forEach(btn=>btn.addEventListener('click', ()=>{
+    for(const c of state.customers) for(const p of c.pets){
+      const g = (p.groomingHistory||[]).find(x=>x.id===btn.dataset.unpaidGroomPaid);
+      if(g){ setGroomPaid(g, true, c, p); toast(`${p.name} marked as paid`); openUnpaidBillsModal('grooming'); return; }
+    }
+  }));
+  document.querySelectorAll('[data-unpaid-groom-open]').forEach(btn=>btn.addEventListener('click', ()=>{
+    const [custId, petId] = btn.dataset.unpaidGroomOpen.split('|');
+    state.activeTab='customers'; state.selectedCustomerId=custId; state.selectedPetId=petId; _subTab='grooming';
+    closeModal(); render();
+  }));
 }
 
 /* Turns a stored contact number into the digits-only format wa.me needs
@@ -3165,12 +3365,39 @@ function normalizeStay(s){
   };
 }
 function normalizeGroom(g){
-  const merged = { addons:[], photos:[], notes:'', sizeCode:'', cutCode:'', details:'', status:'Not arrived', groomColor:null, reminderSent:false, ...g };
+  const merged = { addons:[], photos:[], notes:'', sizeCode:'', cutCode:'', details:'', status:'Not arrived', groomColor:null, reminderSent:false, paid:false, ...g };
+  merged.paid = !!merged.paid;
   if(!Array.isArray(merged.apptTypes)){
     merged.apptTypes = merged.apptType ? [merged.apptType] : [];
   }
   if(!GROOM_STATUSES.includes(merged.status)) merged.status = 'Not arrived';
   return merged;
+}
+/* Unpaid bills (5 Dec 2026). A grooming appointment is billed on its own
+   (and so needs a Paid tick) unless it's a free FBG or it happened while
+   the pet was boarding — "(Boarding)"-tagged appointments are charged on
+   the stay's bill instead, so they never show up as unpaid grooming. */
+function groomIsBillable(g){
+  if(!g) return false;
+  if((g.apptTypes||[]).includes('FBG')) return false;
+  if(/^\(Boarding\)/.test(g.notes||'')) return false;
+  return true;
+}
+/* Flips one appointment's Paid tick and records it in the Change log
+   (with Undo), since marking a bill paid is worth an audit trail. */
+function setGroomPaid(g, paid, cust, pet){
+  if(!g || !!g.paid === !!paid) return;
+  const label = `${pet ? pet.name : 'Grooming'} · ${fmtDate(g.date)} ${g.time||''}${cust ? ' · '+cust.name : ''}`;
+  logChange('Grooming', { groomId: g.id }, label, 'paid', 'Grooming paid', !!g.paid, !!paid);
+  g.paid = !!paid;
+  scheduleSync();
+  updateUnpaidBillsBtn();
+}
+function groomPaidBtnHtml(g, attr){
+  if(!groomIsBillable(g)) return '';
+  return g.paid
+    ? `<button type="button" class="btn btn-sm" ${attr}="${g.id}" title="Tap to mark as not paid" style="color:#1a7f37;border-color:#1a7f37;">✅ Paid</button>`
+    : `<button type="button" class="btn btn-sm" ${attr}="${g.id}" title="Tap once the customer has paid" style="color:var(--danger);border-color:var(--danger);">💰 Unpaid</button>`;
 }
 function normalizeIncident(inc){
   return {
@@ -3282,6 +3509,7 @@ function render(){
   else renderGroomingAvailability();
   saveNavState();
   scheduleSync();
+  updateUnpaidBillsBtn();
 }
 
 function renderTabs(){
@@ -3891,6 +4119,19 @@ function renderTodayView(){
       if(g){ g.status = sel.value; scheduleSync(); toast(`Status set to "${g.status}"`); }
     });
   });
+  main.querySelectorAll('[data-today-groom-paid]').forEach(btn=>{
+    btn.addEventListener('click', (e)=>{
+      e.stopPropagation();
+      const [custId, petId] = btn.dataset.todayGroomPaid.split('|');
+      const cust = getCustomer(custId);
+      const pet = cust && cust.pets.find(p=>p.id===petId);
+      const g = pet && (pet.groomingHistory||[]).find(g=>g.id===btn.dataset.gid);
+      if(!g) return;
+      setGroomPaid(g, !g.paid, cust, pet);
+      renderTodayView();
+      toast(g.paid ? 'Marked as paid' : 'Marked as not paid');
+    });
+  });
   main.querySelectorAll('[data-today-checkout]').forEach(btn=>{
     btn.addEventListener('click', (e)=>{
       e.stopPropagation();
@@ -4199,7 +4440,10 @@ function todayGroomCardHtml(cust, pet, g){
       <div class="today-card-sub">${g.time||'—'} · ${esc(g.bay)||'No bay'} · ${esc((g.apptTypes||[]).join(', '))||'—'}</div>
       ${todayRiskLineHtml([pet], false)}
     </div>
-    <select data-today-groom-status="${cust.id}|${pet.id}|${g.id}" style="padding:5px 7px;border:1px solid var(--line);border-radius:7px;font-size:12.5px;">${GROOM_STATUSES.map(s=>`<option ${s===gStatus?'selected':''}>${esc(s)}</option>`).join('')}</select>
+    <div style="display:flex;flex-direction:column;gap:6px;align-items:stretch;">
+      <select data-today-groom-status="${cust.id}|${pet.id}|${g.id}" style="padding:5px 7px;border:1px solid var(--line);border-radius:7px;font-size:12.5px;">${GROOM_STATUSES.map(s=>`<option ${s===gStatus?'selected':''}>${esc(s)}</option>`).join('')}</select>
+      ${groomPaidBtnHtml(g, `data-today-groom-paid="${cust.id}|${pet.id}" data-gid`)}
+    </div>
   </div>`;
 }
 
@@ -4996,6 +5240,7 @@ function groomCardHtml(g){
       </div>
       <div class="card-head-actions">
         <select data-groom-status="${g.id}" style="padding:5px 7px;border:1px solid var(--line);border-radius:7px;font-size:12.5px;" onclick="event.stopPropagation()">${GROOM_STATUSES.map(s=>`<option ${s===gStatus?'selected':''}>${esc(s)}</option>`).join('')}</select>
+        ${groomPaidBtnHtml(g, 'data-groom-paid')}
         <button class="btn btn-sm" data-act="edit-groom" data-groom="${g.id}">Edit</button>
         <button class="btn btn-sm btn-danger" data-act="delete-groom" data-groom="${g.id}">Delete</button>
       </div>
@@ -5588,6 +5833,16 @@ function wireSubContentEvents(cust, pet){
       if(g){ g.status = sel.value; scheduleSync(); toast(`Status set to "${g.status}"`); }
     });
   });
+  root.querySelectorAll('[data-groom-paid]').forEach(btn=>{
+    btn.addEventListener('click', (e)=>{
+      e.stopPropagation();
+      const g = pet.groomingHistory.find(g=>g.id===btn.dataset.groomPaid);
+      if(!g) return;
+      setGroomPaid(g, !g.paid, cust, pet);
+      renderPetSubContent(cust, pet);
+      toast(g.paid ? 'Marked as paid' : 'Marked as not paid');
+    });
+  });
   // --- bulk selection & bulk actions on the Grooming history tab ---
   root.querySelectorAll('[data-groom-select-check]').forEach(cb=>{
     cb.addEventListener('change', ()=>{
@@ -5965,7 +6220,7 @@ function allCustomerStays(cust){
   });
   return out.sort((a,b)=> b.stay.checkIn.localeCompare(a.stay.checkIn));
 }
-function openPaymentModal(cust, existing, presetStayId){
+function openPaymentModal(cust, existing, presetStayId, onDone){
   const presetIds = Array.isArray(presetStayId) ? presetStayId : (presetStayId ? [presetStayId] : []);
   const p = existing || { id:'', type:'Deposit', amount:'', date: todayStr(), receiptNo:'', stayIds: presetIds };
   const stays = allCustomerStays(cust).sort((x,y)=>stayPickerOrder(x.stay, y.stay));
@@ -6052,7 +6307,8 @@ function openPaymentModal(cust, existing, presetStayId){
     }
     else{ cust.payments.push({ id:uid('pay'), ...data }); }
     maybeAutoMarkChargesPaid(cust, data.stayIds);
-    closeModal(); renderCustomersMain(); scheduleSync(); toast(existing?'Payment updated':'Payment added');
+    if(onDone){ render(); onDone(); } else { closeModal(); renderCustomersMain(); }
+    scheduleSync(); updateUnpaidBillsBtn(); toast(existing?'Payment updated':'Payment added');
   });
 }
 
@@ -7971,6 +8227,7 @@ document.getElementById('policiesBtn').addEventListener('click', openPoliciesMod
 document.getElementById('historyBtn').addEventListener('click', openChangeLogModal);
 document.getElementById('archiveBtn').addEventListener('click', openArchiveModal);
 document.getElementById('scheduleBtn').addEventListener('click', ()=>openRemindersModal());
+document.getElementById('unpaidBillsBtn').addEventListener('click', ()=>openUnpaidBillsModal());
 function openPoliciesModal(){
   openModal(`
     <div class="modal-head"><h3>Boarding policies</h3><button class="modal-close">✕</button></div>
@@ -8468,6 +8725,7 @@ function mapGroomRow(g, petId, customerId){
     appt_types: g.apptTypes || [], size_code: g.sizeCode || null, cut_code: g.cutCode || null,
     details: g.details || null, addons: g.addons || [], photos: g.photos || [], notes: g.notes || null,
     status: g.status || 'Not arrived', groom_color: g.groomColor || null, reminder_sent: !!g.reminderSent,
+    paid: !!g.paid,
   };
 }
 /* Every grooming appointment across every pet, flattened to one list —
@@ -8505,7 +8763,7 @@ function groomFromRow(g){
     id: g.id, date: g.date, time: g.time || '', bay: g.bay || '', apptTypes: g.appt_types || [],
     sizeCode: g.size_code || '', cutCode: g.cut_code || '', details: g.details || '',
     addons: g.addons || [], photos: g.photos || [], notes: g.notes || '', status: g.status,
-    groomColor: g.groom_color || null, reminderSent: !!g.reminder_sent,
+    groomColor: g.groom_color || null, reminderSent: !!g.reminder_sent, paid: !!g.paid,
     // The rest of the app looks these up directly off the appointment
     // object (e.g. the grooming grid's cust/pet lookup) rather than only
     // relying on which pet's array it's nested in — omitting them here
@@ -8885,10 +9143,15 @@ async function loadShopConfigFromTables(){
    qualify — anything Active/in-progress is never included regardless of
    date. */
 function findArchivableRecords(cutoff){
-  const stays = flattenAllStays(state.customers).filter(({stay}) => stay.status==='Past' && stay.checkOut < cutoff);
+  // 5 Dec 2026: anything still unpaid stays live so it keeps showing on
+  // the Unpaid bills list — it's only archived once it's been settled.
+  const stays = flattenAllStays(state.customers).filter(({stay}) => {
+    if(!(stay.status==='Past' && stay.checkOut < cutoff)) return false;
+    try{ const owner = findStayOwnerCustomer(stay.id); return !owner || computeStayBilling(owner, stay).balance <= 0.004; }catch(err){ return false; }
+  });
   const archivableStayIds = new Set(stays.map(({stay})=>stay.id));
   const grooms = flattenAllGrooms(state.customers).filter(({groom}) =>
-    (groom.status==='Done & informed' || groom.status==='Picked up') && groom.date < cutoff);
+    (groom.status==='Done & informed' || groom.status==='Picked up') && groom.date < cutoff && (groom.paid || !groomIsBillable(groom)));
   const payments = flattenAllPayments(state.customers).filter(({pmt}) => {
     const ids = pmt.stayIds || [];
     // 9 Nov 2026: a Deposit linked to no stay is credit the customer still
@@ -9137,7 +9400,7 @@ async function restoreArchivedRecord(kind, id){
         id: row.id, date: row.date, time: row.time || '', bay: row.bay || '', apptTypes: row.appt_types || [],
         sizeCode: row.size_code || '', cutCode: row.cut_code || '', details: row.details || '',
         addons: row.addons || [], photos: row.photos || [], notes: row.notes || '', status: row.status,
-        groomColor: row.groom_color || null, reminderSent: !!row.reminder_sent,
+        groomColor: row.groom_color || null, reminderSent: !!row.reminder_sent, paid: !!row.paid,
         customerId: row.customer_id, petId: row.pet_id,
       });
       const { data, error: upErr } = await sb.from('grooming_appointments').upsert(mapGroomRow(groom, pet.id, row.customer_id)).select().single();
